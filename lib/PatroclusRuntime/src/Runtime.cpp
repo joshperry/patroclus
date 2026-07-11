@@ -40,6 +40,19 @@ Meter& Runtime::addMeter(const char* serviceId, const char* name, const char* de
     return m;
 }
 
+void Runtime::enableGensetHandoff(const char* inletMeterServiceId) {
+    gensetHandoffEnabled_ = true;
+    inletMeterId_ = inletMeterServiceId;
+}
+
+Meter* Runtime::gensetInletMeter() {
+    if (!inletMeterId_) return nullptr;
+    for (size_t i = 0; i < meterCount_; i++) {
+        if (strcmp(meters_[i].serviceId, inletMeterId_) == 0) return &meters_[i];
+    }
+    return nullptr;
+}
+
 // ============================================================================
 // Lifecycle
 // ============================================================================
@@ -227,6 +240,18 @@ void Runtime::runStateMachine() {
                                            : String("Portal ready: ") + portalId());
                 changeState(STATE_RUNNING);
                 lastPublishTime_ = 0;    // Force immediate publish
+
+                // Now the portal is known, arm the genset-handoff watch (per-connection).
+                if (gensetHandoffEnabled_) {
+                    char t[64];
+                    snprintf(t, sizeof(t), "N/%s/genset/+/StatusCode", portalId());
+                    mqttClient_.subscribe(t);
+                    snprintf(t, sizeof(t), "N/%s/genset/+/Ac/#", portalId());
+                    mqttClient_.subscribe(t);
+                    lastKeepalive_ = 0;   // force an immediate keepalive + full republish
+                    keepaliveCount_ = 0;
+                    DEBUG_PRINTLN("Genset handoff armed (subscribed StatusCode + Ac)");
+                }
             } else if (stateTime > REGISTRATION_TIMEOUT_MS) {
                 // Registration and binding are per-connection: retry means redoing the
                 // whole handshake on a fresh connection.
@@ -350,6 +375,8 @@ bool Runtime::mqttConnect() {
             mqttClient_.subscribe("N/+/system/0/Serial");
             DEBUG_PRINTLN("Subscribed to: N/+/system/0/Serial (portal discovery)");
         }
+        // Genset-handoff subscriptions need the portal id, which isn't known until the
+        // session binds - deferred to the STATE_RUNNING transition (subscribeGenset).
 
         publishLog(String("Online - ") + version_ + " @ " + WiFi.localIP().toString() +
                    " OTA: http://" + WiFi.localIP().toString() + ":" + String(HTTP_OTA_PORT) + "/update");
@@ -410,6 +437,11 @@ void Runtime::onProjectMessageCb(const char* topic, const uint8_t* payload,
 
     // N/<portal>/system/0/Serial -> the portal id (for external composite writes).
     self->learnPortalFromTopic(topic);
+
+    // N/<portal>/genset/<inst>/{StatusCode,Ac/...} -> genset run-state + AC capability.
+    if (self->gensetHandoffEnabled_) {
+        self->handleGensetMessage(topic, (const uint8_t*)buffer, length);
+    }
 }
 
 void Runtime::mqttCallbackCb(char* topic, byte* payload, unsigned int length) {
@@ -459,13 +491,135 @@ void Runtime::publishExternalMeter(Meter& meter) {
 }
 
 void Runtime::publishAllMeters() {
+    pumpGensetKeepalive();
+
+    // Hand off to the genset only when it's running AND advertises writable AC paths
+    // (else we'd drop the inlet power into a genset that can't show it).
+    bool handoff = gensetHandoffEnabled_ && gensetRunning_ && gensetAcCapable_
+                   && portalId()[0] && gensetInstance_ >= 0;
+    Meter* inlet = handoff ? gensetInletMeter() : nullptr;
+
     for (size_t i = 0; i < meterCount_; i++) {
-        if (meters_[i].isExternal()) {
-            publishExternalMeter(meters_[i]);
+        Meter& m = meters_[i];
+        if (m.isExternal()) {
+            publishExternalMeter(m);
+        } else if (inlet && &m == inlet) {
+            // Transfer switch is feeding the genset: mirror the inlet reading onto the
+            // genset AC paths and zero this grid service (counted once, as genset). Both
+            // go via raw W/ so they land together (a proxy-path zero lagged + briefly
+            // double-counted in the original firmware).
+            writeGensetAc(m, false);
+            zeroInletGrid(m);
         } else {
-            publishVirtualMeter(meters_[i]);
+            publishVirtualMeter(m);
         }
     }
+
+    // OFF edge: handoff just ended. Zero the genset AC once, synced with the grid meter
+    // resuming real values, to close the window before hypnos's own StatusCode-driven
+    // zero lands (hypnos is the durable zeroer; this just tightens the seam).
+    if (handoffActive_ && !handoff) {
+        Meter* m = gensetInletMeter();
+        if (m && portalId()[0] && gensetInstance_ >= 0) writeGensetAc(*m, true);
+    }
+    handoffActive_ = handoff;
+}
+
+// Raw W/ write onto any service's dbus path (ours or another board's).
+void Runtime::writeW(const char* service, int instance, const char* leaf, float val) {
+    const char* portal = portalId();
+    if (!portal[0] || instance < 0) return;
+    char topic[96];
+    int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s", portal, service, instance, leaf);
+    if (n <= 0 || n >= (int)sizeof(topic)) return;
+    char payload[48];
+    snprintf(payload, sizeof(payload), "{\"value\":%.2f}", val);
+    mqttClient_.publish(topic, payload);
+}
+
+// Keep the GX pushing non-retained N/ genset topics (StatusCode/Ac), which it stops
+// after ~60 s of no keepalive. The first of a connection (and every Nth) forces a full
+// republish so a genset that appeared after we connected is (re)learned.
+void Runtime::pumpGensetKeepalive() {
+    if (!gensetHandoffEnabled_ || !mqttClient_.connected() || !portalId()[0]) return;
+    unsigned long now = millis();
+    if (lastKeepalive_ != 0 && now - lastKeepalive_ < GENSET_KEEPALIVE_MS) return;
+    lastKeepalive_ = now;
+
+    char topic[48];
+    snprintf(topic, sizeof(topic), "R/%s/keepalive", portalId());
+    bool full = (keepaliveCount_ % GENSET_REPUBLISH_EVERY) == 0;
+    keepaliveCount_++;
+    mqttClient_.publish(topic, full ? "" : "{\"keepalive-options\":[\"suppress-republish\"]}");
+}
+
+// N/<portal>/genset/<inst>/{StatusCode,Ac/...}: track the genset's run-state and whether
+// it advertises writable AC paths (a genset without them never becomes capable, so we
+// safely leave the inlet on grid). Generic - follows whichever genset is running.
+void Runtime::handleGensetMessage(const char* topic, const uint8_t* payload, size_t length) {
+    const char* portal = portalId();
+    if (!portal[0]) return;
+    char prefix[48];
+    int plen = snprintf(prefix, sizeof(prefix), "N/%s/genset/", portal);
+    if (plen <= 0 || strncmp(topic, prefix, plen) != 0) return;
+    const char* rest = topic + plen;          // "<inst>/<sub>"
+    const char* slash = strchr(rest, '/');
+    if (!slash || slash == rest) return;
+    int inst = atoi(rest);
+    const char* sub = slash + 1;
+
+    if (strcmp(sub, "StatusCode") == 0) {
+        JsonDocument doc;
+        if (deserializeJson(doc, payload, length)) return;
+        if (doc["value"].isNull()) return;
+        gensetInstance_ = inst;
+        bool run = doc["value"].as<int>() == GENSET_RUNNING_STATUSCODE;
+        if (run != gensetRunning_) {
+            gensetRunning_ = run;
+            DEBUG_PRINTF("Genset %d -> %s\n", inst, run ? "RUNNING" : "stopped");
+        }
+    } else if (strncmp(sub, "Ac/", 3) == 0) {
+        gensetInstance_ = inst;
+        if (!gensetAcCapable_) {
+            gensetAcCapable_ = true;
+            DEBUG_PRINTF("Genset %d advertises writable AC paths\n", inst);
+        }
+    }
+}
+
+// Mirror the inlet meter's per-leg readings onto W/<portal>/genset/<inst>/Ac/* (or zero
+// them). Matches hypnos's genset AC path set (its zero_gen_ac complement).
+void Runtime::writeGensetAc(const Meter& inlet, bool zero) {
+    if (gensetInstance_ < 0) return;
+    const MeterData& phys = canMeter_.data();
+    const char* legs[] = {"Ac/L1", "Ac/L2", "Ac/L3"};
+    char leaf[40];
+    float total = 0;
+    for (int v = 0; v < 3; v++) {
+        int ph = inlet.physicalPhase[v];
+        if (ph < 0 || ph >= 3) continue;
+        const PhaseMeasurement& d = phys.phases[ph];
+        float powr = zero ? 0.0f : d.power;
+        snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.voltage);
+        snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.current);
+        snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeW("genset", gensetInstance_, leaf, powr);
+        total += powr;
+    }
+    writeW("genset", gensetInstance_, "Ac/Power", total);
+    writeW("genset", gensetInstance_, "Ac/Frequency", zero ? 0.0f : phys.frequency);
+}
+
+// Zero the inlet meter's OWN grid service power paths (raw W/, synced with the genset
+// write) so the transfer-switched power is reported once - as genset, not grid.
+void Runtime::zeroInletGrid(const Meter& inlet) {
+    int inst = gxSession_->instance(inlet.serviceId);
+    if (inst < 0) return;
+    const char* legPower[] = {"Ac/L1/Power", "Ac/L2/Power", "Ac/L3/Power"};
+    for (int v = 0; v < 3; v++) {
+        if (inlet.physicalPhase[v] < 0) continue;
+        writeW("grid", inst, legPower[v], 0.0f);
+    }
+    writeW("grid", inst, "Ac/Power", 0.0f);
 }
 
 // The GX portal id: from the session once our own services bind, else the value
@@ -592,6 +746,14 @@ void Runtime::handleCommand(const char* cmd) {
             } else {
                 response += " inst=" + String(gxSession_->instance(meters_[i].serviceId)) + "\n";
             }
+        }
+
+        if (gensetHandoffEnabled_) {
+            response += "\nGenset handoff: inlet=" + String(inletMeterId_ ? inletMeterId_ : "?");
+            response += " genset=" + String(gensetInstance_);
+            response += " running=" + String(gensetRunning_ ? "yes" : "no");
+            response += " acCapable=" + String(gensetAcCapable_ ? "yes" : "no");
+            response += " active=" + String(handoffActive_ ? "YES" : "no") + "\n";
         }
 
         publishLog(response);

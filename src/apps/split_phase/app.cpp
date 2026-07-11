@@ -9,6 +9,12 @@
  * patroclus02) with its CTs clamped at the inverter - see that app and the plan's
  * accounting notes.
  *
+ * This inlet is transfer-switched (shore OR generator), so it can't be a static grid
+ * meter: while a genset runs, its output feeds this same inlet. enableGensetHandoff
+ * mirrors the reading onto hypnos's genset AC paths and zeros this grid service then, so
+ * the power is counted once - as genset, not grid. hypnos owns the genset device and
+ * zeros its AC when the genset stops (the complement of our fill).
+ *
  * Build: pio run -e split_phase        (OTA: pio run -e split_phase_ota -t upload)
  */
 #include "Runtime.h"
@@ -24,6 +30,10 @@ void setup() {
     rt.addMeter("grid_shore", "Shore Power", "grid")
         .mapPhase(0, 0)
         .mapPhase(1, 1);
+
+    // While a genset runs, hand this inlet's reading to the genset service (and zero the
+    // grid service) so the transfer-switched power isn't double-counted as grid+genset.
+    rt.enableGensetHandoff("grid_shore");
 
     rt.begin();
 }

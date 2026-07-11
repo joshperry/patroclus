@@ -129,6 +129,16 @@
 #define CAN_CAPTURE_BUFFER_SIZE     64      // Max frames to buffer for MQTT publish
 #define CAN_CAPTURE_INTERVAL_MS     100     // Publish captured frames every N ms
 
+// Generator handoff (a transfer-switched inlet meter -> the running genset's AC paths).
+// When a generator runs, the AC transfer switch feeds its output through the same inlet
+// the grid meter measures, so that reading is really the generator's output. Reporting
+// it on the grid meter AND a genset service double-counts it in systemcalc, so while a
+// genset runs we mirror the inlet reading onto hypnos's genset AC paths and zero the
+// grid meter (exactly one service reports the power). See enableGensetHandoff().
+#define GENSET_RUNNING_STATUSCODE   8       // Venus genset /StatusCode 8 = Running
+#define GENSET_KEEPALIVE_MS         25000   // keep the GX pushing N/ genset topics (<60s)
+#define GENSET_REPUBLISH_EVERY      10      // every Nth keepalive forces a full republish
+
 // ============================================================================
 // Hardware Configuration (XIAO ESP32-S3)
 // ============================================================================

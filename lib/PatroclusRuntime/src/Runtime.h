@@ -59,6 +59,13 @@ public:
     void setIdentity(const char* clientId, const char* version = DEVICE_VERSION);
     Meter& addMeter(const char* serviceId, const char* name, const char* deviceType);
 
+    // Turn the named own meter into a transfer-switched inlet: while any Venus genset
+    // reports Running, mirror this meter's readings onto that genset's AC paths and zero
+    // this meter's own grid service (so the generator's output is counted once, as
+    // genset - not grid). Off-genset it publishes normally. hypnos owns the genset
+    // device and zeroes its AC when the genset stops (the complement of our fill).
+    void enableGensetHandoff(const char* inletMeterServiceId);
+
     // --- lifecycle -----------------------------------------------------------
     void begin();   // bring up CAN, WiFi, MQTT, OTA, LED; build the projector session
     void loop();    // pump everything (call from Arduino loop())
@@ -91,6 +98,16 @@ private:
     const char* portalId() const;
     bool registrationReady() const;
     void learnPortalFromTopic(const char* topic);
+
+    // raw W/<portal>/<service>/<inst>/<leaf> = {"value":val} (the flashmq dbus bridge)
+    void writeW(const char* service, int instance, const char* leaf, float val);
+
+    // genset handoff (transfer-switched inlet meter -> running genset's AC paths)
+    void handleGensetMessage(const char* topic, const uint8_t* payload, size_t length);
+    void pumpGensetKeepalive();
+    void writeGensetAc(const Meter& inlet, bool zero);   // fill (zero=false) or clear
+    void zeroInletGrid(const Meter& inlet);              // W/-write 0 to the grid service
+    Meter* gensetInletMeter();                           // the inlet meter, or null
 
     // commands
     void handleCommand(const char* cmd);
@@ -130,6 +147,16 @@ private:
     bool hasOwnServices_ = false;       // any meter that registers its own GX service
     bool hasExternalTargets_ = false;   // any meter that raw-writes onto another service
     char discoveredPortal_[32] = {0};   // portal id learned from N/+/system/0/Serial
+
+    // --- genset handoff ------------------------------------------------------
+    bool gensetHandoffEnabled_ = false;
+    const char* inletMeterId_ = nullptr;  // the own grid meter that is the switched inlet
+    int gensetInstance_ = -1;             // genset device instance we're following
+    bool gensetRunning_ = false;          // last seen StatusCode == GENSET_RUNNING_STATUSCODE
+    bool gensetAcCapable_ = false;        // genset advertises writable Ac/ paths
+    bool handoffActive_ = false;          // currently mirroring inlet -> genset (edge detect)
+    unsigned long lastKeepalive_ = 0;
+    unsigned long keepaliveCount_ = 0;
 
     // --- networking / projector ----------------------------------------------
 #if MQTT_USE_TLS
