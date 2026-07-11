@@ -56,6 +56,25 @@ public:
         return *this;
     }
 
+    // --- composite external write ---------------------------------------------
+    // When set, this meter does NOT register its own GX service. Instead the runtime
+    // raw-writes each key its projection fills to W/<portal>/<externalType>/<externalInstance>/<key>,
+    // feeding a value a device can't self-measure onto that device's own service - e.g.
+    // patroclus02 writing the Magnum inverter's real AC power onto hypnos's vebus device
+    // (hypnos owns identity/state/V/I; patroclus02 owns the power). The projection MUST
+    // emit the TARGET service's leaf paths (vebus uses "Ac/ActiveIn/L1/P", not the grid
+    // meter's "Ac/L1/Power") and should emit 0 rather than skip when the CT is stale, so
+    // the target never holds a phantom value. See [[inverter-accounting-direction]].
+    const char* externalType = nullptr;     // e.g. "vebus"; null = normal own-service meter
+    int externalInstance = -1;              // that service's device instance on the GX
+
+    Meter& writeToExternal(const char* type, int instance) {
+        externalType = type;
+        externalInstance = instance;
+        return *this;
+    }
+    bool isExternal() const { return externalType != nullptr; }
+
     int phaseCount() const {
         int n = 0;
         for (int i = 0; i < 3; i++) if (physicalPhase[i] >= 0) n++;

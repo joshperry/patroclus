@@ -47,7 +47,7 @@
 // instance by the app via Runtime::setIdentity(); this is only the fallback for an
 // app that never calls it.
 #define CLIENT_ID_DEFAULT "patroclus"
-#define DEVICE_VERSION "v0.7.0"
+#define DEVICE_VERSION "v0.8.0"
 
 // ============================================================================
 // HTTP OTA Configuration

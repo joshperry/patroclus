@@ -69,17 +69,35 @@ void Runtime::begin() {
     Serial.println();
 #endif
 
-    // gx-projector-client service table: every virtual meter registers as dbus type
+    // gx-projector-client service table: every OWN virtual meter registers as dbus type
     // "grid" (as v1 did); the grid-vs-acload identity travels as DeviceType in the
-    // registration init instead (see fillMeterInitCb).
+    // registration init instead (see fillMeterInitCb). External meters (writeToExternal)
+    // register nothing - they raw-write onto another board's service - so they're skipped
+    // here and the session announces only the own services.
+    size_t ownCount = 0;
     for (size_t i = 0; i < meterCount_; i++) {
-        services_[i].tag = meters_[i].serviceId;
-        services_[i].type = "grid";
+        if (meters_[i].isExternal()) {
+            hasExternalTargets_ = true;
+            continue;
+        }
+        services_[ownCount].tag = meters_[i].serviceId;
+        services_[ownCount].type = "grid";
+        ownCount++;
     }
+    hasOwnServices_ = ownCount > 0;
+
+    // Bring-up escape hatch: if portal discovery (retained N/<portal>/system/0/Serial)
+    // ever proves flaky on a contributor board, -DGX_PORTAL_OVERRIDE="<portal>" seeds it
+    // directly. Live discovery still overwrites this with the same value when it arrives.
+#ifdef GX_PORTAL_OVERRIDE
+    strncpy(discoveredPortal_, GX_PORTAL_OVERRIDE, sizeof(discoveredPortal_) - 1);
+#endif
 
     // The session exposes the portal id + per-meter W/ topic bases; the client runs the
-    // whole projector contract prologue and binds asynchronously.
-    gxSession_ = new gx::GxSession(clientId_, version_, services_, meterCount_);
+    // whole projector contract prologue and binds asynchronously. A pure-contributor
+    // board (ownCount == 0) still connects, but learns the portal from a retained
+    // N/<portal>/system/0/Serial subscription instead of a registration reply.
+    gxSession_ = new gx::GxSession(clientId_, version_, services_, ownCount);
     gxClient_ = new gx::GxClient(mqttClient_, *gxSession_);
     gxClient_->setInitFiller(&Runtime::fillMeterInitCb, this);
     gxClient_->setMessageHandler(&Runtime::onProjectMessageCb, this);
@@ -203,9 +221,10 @@ void Runtime::runStateMachine() {
                 break;
             }
 
-            if (gxSession_->bound()) {
-                DEBUG_PRINTLN("All meters registered successfully");
-                publishLog("All meters registered");
+            if (registrationReady()) {
+                DEBUG_PRINTLN("Registration/portal ready");
+                publishLog(hasOwnServices_ ? "All meters registered"
+                                           : String("Portal ready: ") + portalId());
                 changeState(STATE_RUNNING);
                 lastPublishTime_ = 0;    // Force immediate publish
             } else if (stateTime > REGISTRATION_TIMEOUT_MS) {
@@ -324,6 +343,14 @@ bool Runtime::mqttConnect() {
         mqttClient_.subscribe(topicCommand_.c_str());
         DEBUG_PRINTF("Subscribed to: %s\n", topicCommand_.c_str());
 
+        // Composite-write boards need the GX portal id but register no service to be
+        // told it. The system serial IS the portal id and is published retained, so a
+        // wildcard subscription hands it to us on connect (routed via onProjectMessageCb).
+        if (hasExternalTargets_) {
+            mqttClient_.subscribe("N/+/system/0/Serial");
+            DEBUG_PRINTLN("Subscribed to: N/+/system/0/Serial (portal discovery)");
+        }
+
         publishLog(String("Online - ") + version_ + " @ " + WiFi.localIP().toString() +
                    " OTA: http://" + WiFi.localIP().toString() + ":" + String(HTTP_OTA_PORT) + "/update");
 
@@ -380,6 +407,9 @@ void Runtime::onProjectMessageCb(const char* topic, const uint8_t* payload,
         self->handleCommand(buffer);
         return;
     }
+
+    // N/<portal>/system/0/Serial -> the portal id (for external composite writes).
+    self->learnPortalFromTopic(topic);
 }
 
 void Runtime::mqttCallbackCb(char* topic, byte* payload, unsigned int length) {
@@ -404,10 +434,73 @@ void Runtime::publishVirtualMeter(Meter& meter) {
     gxClient_->publishProxy(doc);   // streamed to device/<id>/Proxy, non-retained
 }
 
+// A composite external meter: raw-write each projected key to W/<portal>/<type>/<inst>/<key>
+// on a service THIS board doesn't own (patroclus02 -> hypnos's vebus). We aren't the
+// service's freakent registrant so we can't use the Proxy channel; raw W/ writes go
+// straight through the flashmq dbus bridge (the technique the old genset handoff used).
+void Runtime::publishExternalMeter(Meter& meter) {
+    const char* portal = portalId();
+    if (!portal || !portal[0]) return;          // portal not learned yet
+    if (meter.externalInstance < 0) return;
+
+    JsonDocument doc;
+    JsonObject values = doc.to<JsonObject>();
+    if (!meter.project(canMeter_.data(), values)) return;  // projection declined
+
+    char topic[128];
+    char payload[48];
+    for (JsonPair kv : values) {
+        int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s",
+                         portal, meter.externalType, meter.externalInstance, kv.key().c_str());
+        if (n <= 0 || n >= (int)sizeof(topic)) continue;
+        snprintf(payload, sizeof(payload), "{\"value\":%.2f}", kv.value().as<float>());
+        mqttClient_.publish(topic, payload);
+    }
+}
+
 void Runtime::publishAllMeters() {
     for (size_t i = 0; i < meterCount_; i++) {
-        publishVirtualMeter(meters_[i]);
+        if (meters_[i].isExternal()) {
+            publishExternalMeter(meters_[i]);
+        } else {
+            publishVirtualMeter(meters_[i]);
+        }
     }
+}
+
+// The GX portal id: from the session once our own services bind, else the value
+// discovered from a retained N/<portal>/system/0/Serial (pure-contributor boards).
+const char* Runtime::portalId() const {
+    if (gxSession_ && gxSession_->bound()) return gxSession_->portalId();
+    return discoveredPortal_;
+}
+
+// Ready to run: own services (if any) are bound, AND the portal is known (if we need it
+// for external writes). A board with only own services is ready on bind; a pure
+// contributor is ready once the portal is discovered.
+bool Runtime::registrationReady() const {
+    bool ownReady = !hasOwnServices_ || (gxSession_ && gxSession_->bound());
+    bool extReady = !hasExternalTargets_ || (portalId()[0] != '\0');
+    return ownReady && extReady;
+}
+
+// Cache the portal id from a "N/<portal>/system/0/Serial" topic (the system serial IS
+// the portal id). Ignores any other topic.
+void Runtime::learnPortalFromTopic(const char* topic) {
+    if (!topic || strncmp(topic, "N/", 2) != 0) return;
+    const char* portal = topic + 2;
+    const char* slash = strchr(portal, '/');
+    if (!slash) return;
+    if (strcmp(slash, "/system/0/Serial") != 0) return;
+
+    size_t len = (size_t)(slash - portal);
+    if (len == 0 || len >= sizeof(discoveredPortal_)) return;
+    if (strncmp(discoveredPortal_, portal, len) == 0 && discoveredPortal_[len] == '\0') {
+        return;  // unchanged
+    }
+    memcpy(discoveredPortal_, portal, len);
+    discoveredPortal_[len] = '\0';
+    DEBUG_PRINTF("Portal discovered: %s\n", discoveredPortal_);
 }
 
 void Runtime::publishCapturedFrames() {
@@ -485,13 +578,20 @@ void Runtime::handleCommand(const char* cmd) {
             response += " (" + String(data.valid ? "ok" : "stale") + ")\n";
         }
 
-        // Virtual meters (the lib binds all-or-nothing)
-        response += "\nVirtual Meters (";
-        response += String(gxSession_->bound() ? "registered" : "pending");
+        // Virtual meters (own services bind all-or-nothing; external meters raw-write
+        // onto another board's service once the portal is known).
+        response += "\nPortal: " + String(portalId()[0] ? portalId() : "(unknown)") + "\n";
+        response += "Virtual Meters (";
+        response += String(registrationReady() ? "ready" : "pending");
         response += "):\n";
         for (size_t i = 0; i < meterCount_; i++) {
-            response += "  " + String(meters_[i].name) + " inst=";
-            response += String(gxSession_->instance(meters_[i].serviceId)) + "\n";
+            response += "  " + String(meters_[i].name);
+            if (meters_[i].isExternal()) {
+                response += " -> " + String(meters_[i].externalType) + "/" +
+                            String(meters_[i].externalInstance) + " (ext)\n";
+            } else {
+                response += " inst=" + String(gxSession_->instance(meters_[i].serviceId)) + "\n";
+            }
         }
 
         publishLog(response);

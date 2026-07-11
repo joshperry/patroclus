@@ -82,8 +82,15 @@ private:
 
     // publishing
     void publishVirtualMeter(Meter& meter);
+    void publishExternalMeter(Meter& meter);
     void publishAllMeters();
     void publishCapturedFrames();
+
+    // portal id / registration readiness (external composite writes need the portal id
+    // even on boards that register no own service; discovered from N/<portal>/system/0/Serial)
+    const char* portalId() const;
+    bool registrationReady() const;
+    void learnPortalFromTopic(const char* topic);
 
     // commands
     void handleCommand(const char* cmd);
@@ -120,6 +127,9 @@ private:
     Meter meters_[GX_MAX_SERVICES];
     gx::ServiceDef services_[GX_MAX_SERVICES];
     size_t meterCount_ = 0;
+    bool hasOwnServices_ = false;       // any meter that registers its own GX service
+    bool hasExternalTargets_ = false;   // any meter that raw-writes onto another service
+    char discoveredPortal_[32] = {0};   // portal id learned from N/+/system/0/Serial
 
     // --- networking / projector ----------------------------------------------
 #if MQTT_USE_TLS
