@@ -248,9 +248,15 @@ void Runtime::runStateMachine() {
                     mqttClient_.subscribe(t);
                     snprintf(t, sizeof(t), "N/%s/genset/+/Ac/#", portalId());
                     mqttClient_.subscribe(t);
+                    // Follow hypnos's detected AC-input source (the actual transfer) so the
+                    // handoff waits for the switch, not just the genset's run-state.
+                    if (GENSET_HANDOFF_REQUIRE_TRANSFER) {
+                        snprintf(t, sizeof(t), "N/%s/vebus/+/Ac/ActiveIn/ActiveInput", portalId());
+                        mqttClient_.subscribe(t);
+                    }
                     lastKeepalive_ = 0;   // force an immediate keepalive + full republish
                     keepaliveCount_ = 0;
-                    DEBUG_PRINTLN("Genset handoff armed (subscribed StatusCode + Ac)");
+                    DEBUG_PRINTLN("Genset handoff armed (subscribed StatusCode + Ac + vebus ActiveInput)");
                 }
             } else if (stateTime > REGISTRATION_TIMEOUT_MS) {
                 // Registration and binding are per-connection: retry means redoing the
@@ -439,8 +445,10 @@ void Runtime::onProjectMessageCb(const char* topic, const uint8_t* payload,
     self->learnPortalFromTopic(topic);
 
     // N/<portal>/genset/<inst>/{StatusCode,Ac/...} -> genset run-state + AC capability.
+    // N/<portal>/vebus/<inst>/Ac/ActiveIn/ActiveInput -> inverter's detected transfer.
     if (self->gensetHandoffEnabled_) {
         self->handleGensetMessage(topic, (const uint8_t*)buffer, length);
+        self->handleInverterTransferMessage(topic, (const uint8_t*)buffer, length);
     }
 }
 
@@ -494,9 +502,28 @@ void Runtime::publishAllMeters() {
     pumpGensetKeepalive();
 
     // Hand off to the genset only when it's running AND advertises writable AC paths
-    // (else we'd drop the inlet power into a genset that can't show it).
-    bool handoff = gensetHandoffEnabled_ && gensetRunning_ && gensetAcCapable_
-                   && portalId()[0] && gensetInstance_ >= 0;
+    // (else we'd drop the inlet power into a genset that can't show it) - and, when
+    // REQUIRE_TRANSFER, only once the inverter confirms the input actually transferred to
+    // the generator (vebus Ac/ActiveIn/ActiveInput == GENSET). StatusCode==Running leads
+    // the physical transfer switch, so gating on it alone swaps a beat early.
+    bool baseline = gensetHandoffEnabled_ && gensetRunning_ && gensetAcCapable_
+                    && portalId()[0] && gensetInstance_ >= 0;
+    bool fallback = GENSET_HANDOFF_FALLBACK_MS > 0 && gensetRunningSince_ != 0
+                    && (millis() - gensetRunningSince_) >= (unsigned long)GENSET_HANDOFF_FALLBACK_MS;
+    bool handoff  = baseline && (!GENSET_HANDOFF_REQUIRE_TRANSFER
+                                 || inverterOnGenset_ || fallback);
+
+    // One-shot notice when the genset is running + AC-capable but the transfer never
+    // confirmed (strict mode, no fallback): the inlet deliberately stays on grid. Makes
+    // the "never swapped" case loud instead of silent.
+    if (GENSET_HANDOFF_REQUIRE_TRANSFER && !transferNotice_ && baseline && !handoff
+        && gensetRunningSince_ != 0
+        && (millis() - gensetRunningSince_) >= (unsigned long)GENSET_TRANSFER_NOTICE_MS) {
+        transferNotice_ = true;
+        publishLog(String("Genset running but inverter has not confirmed the transfer "
+                          "(ActiveInput=") + inverterActiveInput_ + "); inlet stays on grid");
+    }
+
     Meter* inlet = handoff ? gensetInletMeter() : nullptr;
 
     for (size_t i = 0; i < meterCount_; i++) {
@@ -515,12 +542,19 @@ void Runtime::publishAllMeters() {
         }
     }
 
-    // OFF edge: handoff just ended. Zero the genset AC once, synced with the grid meter
-    // resuming real values, to close the window before hypnos's own StatusCode-driven
-    // zero lands (hypnos is the durable zeroer; this just tightens the seam).
-    if (handoffActive_ && !handoff) {
+    // Edge logging (test visibility) + OFF-edge zeroing. On the OFF edge, zero the genset
+    // AC once, synced with the grid meter resuming real values, to close the window before
+    // hypnos's own StatusCode-driven zero lands (hypnos is the durable zeroer; this just
+    // tightens the seam).
+    if (handoff && !handoffActive_) {
+        unsigned long dt = gensetRunningSince_ ? (millis() - gensetRunningSince_) : 0;
+        publishLog(String("Genset handoff ON: inlet -> genset (") +
+                   (inverterOnGenset_ ? "transfer-confirmed" : "fallback") +
+                   ", " + dt + "ms after running)");
+    } else if (handoffActive_ && !handoff) {
         Meter* m = gensetInletMeter();
         if (m && portalId()[0] && gensetInstance_ >= 0) writeGensetAc(*m, true);
+        publishLog("Genset handoff OFF: inlet -> grid");
     }
     handoffActive_ = handoff;
 }
@@ -576,6 +610,8 @@ void Runtime::handleGensetMessage(const char* topic, const uint8_t* payload, siz
         bool run = doc["value"].as<int>() == GENSET_RUNNING_STATUSCODE;
         if (run != gensetRunning_) {
             gensetRunning_ = run;
+            gensetRunningSince_ = run ? millis() : 0;
+            if (!run) transferNotice_ = false;   // re-arm the one-shot for the next run
             DEBUG_PRINTF("Genset %d -> %s\n", inst, run ? "RUNNING" : "stopped");
         }
     } else if (strncmp(sub, "Ac/", 3) == 0) {
@@ -584,6 +620,36 @@ void Runtime::handleGensetMessage(const char* topic, const uint8_t* payload, siz
             gensetAcCapable_ = true;
             DEBUG_PRINTF("Genset %d advertises writable AC paths\n", inst);
         }
+    }
+}
+
+// N/<portal>/vebus/<inst>/Ac/ActiveIn/ActiveInput: hypnos's AcInputSelector publishes the
+// input source it has actually locked onto - AC_IN_1(0)=shore, AC_IN_2(1)=generator,
+// NONE(240)=inverting. It keys off the real AC transfer (not the genset run-state), so this
+// is our "the switch has flopped to the gen" signal. We gate the handoff on it.
+void Runtime::handleInverterTransferMessage(const char* topic, const uint8_t* payload, size_t length) {
+    if (!GENSET_HANDOFF_REQUIRE_TRANSFER) return;
+    const char* portal = portalId();
+    if (!portal[0]) return;
+    char prefix[48];
+    int plen = snprintf(prefix, sizeof(prefix), "N/%s/vebus/", portal);
+    if (plen <= 0 || strncmp(topic, prefix, plen) != 0) return;
+    // rest = "<inst>/Ac/ActiveIn/ActiveInput"; match only the ActiveInput leaf.
+    const char* rest = topic + plen;
+    const char* leaf = strchr(rest, '/');
+    if (!leaf || strcmp(leaf, "/Ac/ActiveIn/ActiveInput") != 0) return;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length)) return;
+    if (doc["value"].isNull()) return;
+    int v = doc["value"].as<int>();
+    if (v == inverterActiveInput_) return;
+    inverterActiveInput_ = v;
+    bool onGen = (v == VEBUS_ACTIVEINPUT_GENSET);
+    if (onGen != inverterOnGenset_) {
+        inverterOnGenset_ = onGen;
+        publishLog(String("Inverter ActiveInput=") + v +
+                   (onGen ? " -> GENSET (transfer confirmed)" : " -> shore/none"));
     }
 }
 

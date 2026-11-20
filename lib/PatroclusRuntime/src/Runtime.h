@@ -104,6 +104,8 @@ private:
 
     // genset handoff (transfer-switched inlet meter -> running genset's AC paths)
     void handleGensetMessage(const char* topic, const uint8_t* payload, size_t length);
+    // hypnos vebus Ac/ActiveIn/ActiveInput -> did the inverter detect the transfer to gen?
+    void handleInverterTransferMessage(const char* topic, const uint8_t* payload, size_t length);
     void pumpGensetKeepalive();
     void writeGensetAc(const Meter& inlet, bool zero);   // fill (zero=false) or clear
     void zeroInletGrid(const Meter& inlet);              // W/-write 0 to the grid service
@@ -155,6 +157,10 @@ private:
     bool gensetRunning_ = false;          // last seen StatusCode == GENSET_RUNNING_STATUSCODE
     bool gensetAcCapable_ = false;        // genset advertises writable Ac/ paths
     bool handoffActive_ = false;          // currently mirroring inlet -> genset (edge detect)
+    unsigned long gensetRunningSince_ = 0; // millis() when StatusCode last went Running (0=not)
+    int  inverterActiveInput_ = -1;       // last vebus Ac/ActiveIn/ActiveInput (-1=unknown)
+    bool inverterOnGenset_ = false;       // inverterActiveInput_ == VEBUS_ACTIVEINPUT_GENSET
+    bool transferNotice_ = false;         // one-shot "running but transfer unconfirmed" latch
     unsigned long lastKeepalive_ = 0;
     unsigned long keepaliveCount_ = 0;
 

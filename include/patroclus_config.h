@@ -28,7 +28,7 @@
 // MQTT Configuration (Victron GX Device)
 // ============================================================================
 #ifndef MQTT_SERVER
-#define MQTT_SERVER "venus.local"
+#define MQTT_SERVER "cerberus.local"
 #endif
 #define MQTT_PORT 8883
 #define MQTT_USE_TLS 1
@@ -138,6 +138,20 @@
 #define GENSET_RUNNING_STATUSCODE   8       // Venus genset /StatusCode 8 = Running
 #define GENSET_KEEPALIVE_MS         25000   // keep the GX pushing N/ genset topics (<60s)
 #define GENSET_REPUBLISH_EVERY      10      // every Nth keepalive forces a full republish
+
+// Gate the handoff on the ACTUAL transfer, not just genset run-state. StatusCode==Running
+// leads the physical transfer switch (it flops a beat later, and hypnos's AcInputSelector
+// deliberately ignores run-state as the trigger for that reason). hypnos publishes the
+// detected source on the vebus service as Ac/ActiveIn/ActiveInput; we follow it and only
+// hand the inlet to the genset once the inverter confirms the input is the generator.
+//   REQUIRE_TRANSFER 1 = gate on ActiveInput==GENSET; 0 = legacy StatusCode-only (A/B).
+//   FALLBACK_MS >0 = engage anyway that long after Running if the transfer never confirms
+//     (safe-hybrid); 0 = strict, never engage without confirmation (a genset that the
+//     inverter can't see never takes the inlet - the mislabel-as-grid is the visible tell).
+#define GENSET_HANDOFF_REQUIRE_TRANSFER 1
+#define GENSET_HANDOFF_FALLBACK_MS      0
+#define VEBUS_ACTIVEINPUT_GENSET        1   // hypnos active_input::AC_IN_2 (0=shore, 240=none)
+#define GENSET_TRANSFER_NOTICE_MS       8000 // one-shot "running but transfer unconfirmed" log
 
 // ============================================================================
 // Hardware Configuration (XIAO ESP32-S3)
