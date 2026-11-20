@@ -101,6 +101,8 @@ private:
 
     // raw W/<portal>/<service>/<inst>/<leaf> = {"value":val} (the flashmq dbus bridge)
     void writeW(const char* service, int instance, const char* leaf, float val);
+    void writeWNull(const char* service, int instance, const char* leaf);
+    void logPhaseFreshness();                            // CAN fresh/stale edge log
 
     // genset handoff (transfer-switched inlet meter -> running genset's AC paths)
     void handleGensetMessage(const char* topic, const uint8_t* payload, size_t length);
@@ -197,6 +199,8 @@ private:
     unsigned long lastLedToggle_ = 0;
     unsigned long lastCapturePublish_ = 0;
     bool ledState_ = false;
+    // Last-seen CAN freshness per physical phase (-1 = not yet sampled), for edge logs.
+    int8_t phaseFresh_[3] = {-1, -1, -1};
 };
 
 }  // namespace patroclus

@@ -498,8 +498,24 @@ void Runtime::publishExternalMeter(Meter& meter) {
     }
 }
 
+// Log each physical phase's CAN freshness EDGE (fresh <-> stale), so a meter gap
+// leaves a record instead of only a frozen-then-invalid value on the GX.
+void Runtime::logPhaseFreshness() {
+    const MeterData& d = canMeter_.data();
+    const char* names[] = {"L1", "L2", "L3"};
+    for (int i = 0; i < 3; i++) {
+        int8_t fresh = isPhaseValid(d, i) ? 1 : 0;
+        if (phaseFresh_[i] >= 0 && fresh != phaseFresh_[i]) {
+            publishLog(String("CAN ") + names[i] + (fresh ? " fresh again" :
+                       " STALE (no frame for " + String(CAN_TIMEOUT_MS) + " ms); publishing invalid"));
+        }
+        phaseFresh_[i] = fresh;
+    }
+}
+
 void Runtime::publishAllMeters() {
     pumpGensetKeepalive();
+    logPhaseFreshness();
 
     // Hand off to the genset only when it's running AND advertises writable AC paths
     // (else we'd drop the inlet power into a genset that can't show it) - and, when
@@ -569,6 +585,16 @@ void Runtime::writeW(const char* service, int instance, const char* leaf, float 
     char payload[48];
     snprintf(payload, sizeof(payload), "{\"value\":%.2f}", val);
     mqttClient_.publish(topic, payload);
+}
+
+// Invalidate a path on a service we don't own (W/ null -> the GX shows it as unknown).
+void Runtime::writeWNull(const char* service, int instance, const char* leaf) {
+    const char* portal = portalId();
+    if (!portal[0] || instance < 0) return;
+    char topic[96];
+    int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s", portal, service, instance, leaf);
+    if (n <= 0 || n >= (int)sizeof(topic)) return;
+    mqttClient_.publish(topic, "{\"value\":null}");
 }
 
 // Keep the GX pushing non-retained N/ genset topics (StatusCode/Ac), which it stops
@@ -661,9 +687,22 @@ void Runtime::writeGensetAc(const Meter& inlet, bool zero) {
     const char* legs[] = {"Ac/L1", "Ac/L2", "Ac/L3"};
     char leaf[40];
     float total = 0;
+    bool anyValid = false;
+    bool anyStale = false;
     for (int v = 0; v < 3; v++) {
         int ph = inlet.physicalPhase[v];
         if (ph < 0 || ph >= 3) continue;
+        // A stale leg is invalidated, not re-sent: re-writing the last CAN reading every
+        // cycle is what held the genset at a phantom 2072 W through a ~2 min CAN gap
+        // (2026-11-20). Zeroing (handoff OFF) is a real value and is always written.
+        if (!zero && !isPhaseValid(phys, ph)) {
+            anyStale = true;
+            snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeWNull("genset", gensetInstance_, leaf);
+            snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeWNull("genset", gensetInstance_, leaf);
+            snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeWNull("genset", gensetInstance_, leaf);
+            continue;
+        }
+        anyValid = true;
         const PhaseMeasurement& d = phys.phases[ph];
         float powr = zero ? 0.0f : d.power;
         snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.voltage);
@@ -671,8 +710,10 @@ void Runtime::writeGensetAc(const Meter& inlet, bool zero) {
         snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeW("genset", gensetInstance_, leaf, powr);
         total += powr;
     }
-    writeW("genset", gensetInstance_, "Ac/Power", total);
-    writeW("genset", gensetInstance_, "Ac/Frequency", zero ? 0.0f : phys.frequency);
+    if (anyStale) writeWNull("genset", gensetInstance_, "Ac/Power");
+    else writeW("genset", gensetInstance_, "Ac/Power", total);
+    if (zero || anyValid) writeW("genset", gensetInstance_, "Ac/Frequency", zero ? 0.0f : phys.frequency);
+    else writeWNull("genset", gensetInstance_, "Ac/Frequency");
 }
 
 // Zero the inlet meter's OWN grid service power paths (raw W/, synced with the genset
