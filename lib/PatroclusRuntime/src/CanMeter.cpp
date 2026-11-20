@@ -13,6 +13,13 @@ bool CanMeter::begin() {
         #endif
     );
 
+    // The meter streams ~140 frames/s, and the main loop only drains the queue between
+    // WiFi/TLS MQTT publishes, which can take far longer than the default 5-frame queue
+    // (~35 ms) covers. With the default, 2026-11-20 showed rx_missed climbing ~135/s and
+    // whole phases going 20 s without a surviving frame. 256 frames rides out ~1.8 s of
+    // loop stall (~5 KB of queue).
+    g_config.rx_queue_len = CAN_RX_QUEUE_LEN;
+
     twai_timing_config_t t_config = TWAI_TIMING_CONFIG_250KBITS();
     twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
@@ -152,8 +159,22 @@ void CanMeter::processFrame(const twai_message_t& msg) {
 void CanMeter::poll() {
     twai_message_t msg;
     while (twai_receive(&msg, 0) == ESP_OK) {
+        framesReceived_++;
         processFrame(msg);
     }
+}
+
+String CanMeter::busHealth() const {
+    twai_status_info_t st;
+    if (twai_get_status_info(&st) != ESP_OK) return "TWAI status unavailable";
+    const char* state = st.state == TWAI_STATE_RUNNING    ? "running"
+                      : st.state == TWAI_STATE_BUS_OFF    ? "BUS-OFF"
+                      : st.state == TWAI_STATE_RECOVERING ? "recovering"
+                                                          : "stopped";
+    return String("state=") + state + " tx_err=" + st.tx_error_counter +
+           " rx_err=" + st.rx_error_counter + " bus_err=" + st.bus_error_count +
+           " rx_missed=" + st.rx_missed_count + " rx_overrun=" + st.rx_overrun_count +
+           " arb_lost=" + st.arb_lost_count + " frames=" + framesReceived_;
 }
 
 }  // namespace patroclus

@@ -75,6 +75,11 @@ public:
     const CanCapture& capture(int i) const { return captureBuffer_[i]; }
     void clearCapture() { captureCount_ = 0; }
 
+    // Frames received since boot, and the TWAI controller's health (bus state + error
+    // counters) - so a sparse feed can be told apart: meter quiet vs. bus taking errors.
+    uint32_t framesReceived() const { return framesReceived_; }
+    String busHealth() const;
+
 private:
     void processFrame(const twai_message_t& msg);
 
@@ -83,6 +88,7 @@ private:
     bool captureEnabled_ = false;
     CanCapture captureBuffer_[CAN_CAPTURE_BUFFER_SIZE];
     int captureCount_ = 0;
+    uint32_t framesReceived_ = 0;
 };
 
 }  // namespace patroclus

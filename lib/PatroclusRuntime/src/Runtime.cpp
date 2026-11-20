@@ -827,6 +827,7 @@ void Runtime::handleCommand(const char* cmd) {
         response += "Freq: " + String(md.frequency, 2) + " Hz\n";
         response += "Total Energy: " + String(md.totalEnergyForward, 3) + " kWh\n";
 
+        response += "CAN: " + canMeter_.busHealth() + "\n";
         response += "\nPhysical Phases:\n";
         const char* phaseNames[] = {"L1", "L2", "L3"};
         for (int i = 0; i < 3; i++) {

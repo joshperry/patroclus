@@ -74,6 +74,11 @@
 // CAN bus speed - VE.CAN uses 250 kbps
 #define CAN_BITRATE 250000
 
+// TWAI RX queue depth (frames). See CanMeter::begin() for why it is this deep.
+#ifndef CAN_RX_QUEUE_LEN
+#define CAN_RX_QUEUE_LEN 256
+#endif
+
 // Operating mode
 // LISTEN_ONLY: Passive sniffing, no ACKs (use when GX is on bus)
 // ACTIVE: Full CAN participation with ACKs (use for bench testing)
