@@ -59,10 +59,12 @@ public:
     // the rest of the firmware still runs).
     bool begin();
 
-    // Drain all pending frames into the decoded MeterData (non-blocking).
-    void poll();
-
-    const MeterData& data() const { return data_; }
+    // A consistent snapshot of the decoded data. Frames are decoded on a dedicated
+    // FreeRTOS task (started by begin()), NOT in the main loop: the loop blocks in
+    // WiFi/TLS MQTT publishes for longer than the meter's ~140 frames/s can be queued,
+    // and frames dropped there starved whole phases (2026-11-20). Returned by value so
+    // the caller never reads half of an update.
+    MeterData data() const;
 
     // --- debug / capture -----------------------------------------------------
     void setSerialDump(bool on) { serialDump_ = on; }
@@ -72,8 +74,8 @@ public:
     bool captureEnabled() const { return captureEnabled_; }
 
     int captureCount() const { return captureCount_; }
-    const CanCapture& capture(int i) const { return captureBuffer_[i]; }
-    void clearCapture() { captureCount_ = 0; }
+    // Move up to `max` buffered frames into `out` and clear the buffer; returns the count.
+    int takeCapture(CanCapture* out, int max);
 
     // Frames received since boot, and the TWAI controller's health (bus state + error
     // counters) - so a sparse feed can be told apart: meter quiet vs. bus taking errors.
@@ -81,14 +83,18 @@ public:
     String busHealth() const;
 
 private:
-    void processFrame(const twai_message_t& msg);
+    static void taskMain(void* self);   // FreeRTOS entry: blocks on twai_receive
+    void processFrame(const twai_message_t& msg);   // call with mux_ held
 
     MeterData data_ = {};
     bool serialDump_ = false;
     bool captureEnabled_ = false;
     CanCapture captureBuffer_[CAN_CAPTURE_BUFFER_SIZE];
     int captureCount_ = 0;
-    uint32_t framesReceived_ = 0;
+    volatile uint32_t framesReceived_ = 0;
+    // Guards data_ and the capture buffer between the CAN task and the main loop.
+    mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
+    TaskHandle_t task_ = nullptr;
 };
 
 }  // namespace patroclus

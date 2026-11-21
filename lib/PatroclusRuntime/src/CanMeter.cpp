@@ -35,6 +35,13 @@ bool CanMeter::begin() {
         return false;
     }
 
+    // Decode on our own task, above the Arduino loop's priority (1) on the same core, so
+    // a frame is pulled off the queue as soon as it lands whatever the loop is blocked on.
+    if (xTaskCreatePinnedToCore(taskMain, "can_rx", 4096, this, CAN_TASK_PRIORITY, &task_, 1) != pdPASS) {
+        DEBUG_PRINTLN("CAN task create failed");
+        return false;
+    }
+
     DEBUG_PRINTLN("TWAI initialized");
     #if CAN_ACTIVE_MODE
     DEBUG_PRINTLN("  Mode: ACTIVE (will ACK frames)");
@@ -47,19 +54,6 @@ bool CanMeter::begin() {
 
 // Process a single CAN frame - VE.CAN energy meter format
 void CanMeter::processFrame(const twai_message_t& msg) {
-    // Dump to serial if enabled
-    if (serialDump_) {
-        if (msg.extd) {
-            Serial.printf("CAN: %08X [%d]", msg.identifier, msg.data_length_code);
-        } else {
-            Serial.printf("CAN: %03X [%d]", msg.identifier, msg.data_length_code);
-        }
-        for (int i = 0; i < msg.data_length_code; i++) {
-            Serial.printf(" %02X", msg.data[i]);
-        }
-        Serial.println();
-    }
-
     // Buffer for MQTT capture if enabled
     if (captureEnabled_ && captureCount_ < CAN_CAPTURE_BUFFER_SIZE) {
         CanCapture& cap = captureBuffer_[captureCount_++];
@@ -156,12 +150,44 @@ void CanMeter::processFrame(const twai_message_t& msg) {
     }
 }
 
-void CanMeter::poll() {
+void CanMeter::taskMain(void* self) {
+    CanMeter* m = static_cast<CanMeter*>(self);
     twai_message_t msg;
-    while (twai_receive(&msg, 0) == ESP_OK) {
-        framesReceived_++;
-        processFrame(msg);
+    for (;;) {
+        if (twai_receive(&msg, portMAX_DELAY) != ESP_OK) continue;
+        m->framesReceived_++;
+        // Serial dump outside the critical section (printing must not hold a spinlock).
+        if (m->serialDump_) {
+            if (msg.extd) {
+                Serial.printf("CAN: %08X [%d]", msg.identifier, msg.data_length_code);
+            } else {
+                Serial.printf("CAN: %03X [%d]", msg.identifier, msg.data_length_code);
+            }
+            for (int i = 0; i < msg.data_length_code; i++) {
+                Serial.printf(" %02X", msg.data[i]);
+            }
+            Serial.println();
+        }
+        portENTER_CRITICAL(&m->mux_);
+        m->processFrame(msg);
+        portEXIT_CRITICAL(&m->mux_);
     }
+}
+
+MeterData CanMeter::data() const {
+    portENTER_CRITICAL(&mux_);
+    MeterData copy = data_;
+    portEXIT_CRITICAL(&mux_);
+    return copy;
+}
+
+int CanMeter::takeCapture(CanCapture* out, int max) {
+    portENTER_CRITICAL(&mux_);
+    int n = captureCount_ < max ? captureCount_ : max;
+    memcpy(out, captureBuffer_, n * sizeof(CanCapture));
+    captureCount_ = 0;
+    portEXIT_CRITICAL(&mux_);
+    return n;
 }
 
 String CanMeter::busHealth() const {

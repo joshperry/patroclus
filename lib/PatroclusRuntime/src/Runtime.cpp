@@ -143,8 +143,7 @@ void Runtime::loop() {
         return;
     }
 
-    // Always poll CAN - even before WiFi/MQTT is up
-    canMeter_.poll();
+    // CAN is decoded on its own task (CanMeter::begin), not here - see CanMeter.h.
 
     if (mqttClient_.connected()) {
         mqttClient_.loop();
@@ -775,8 +774,10 @@ void Runtime::publishCapturedFrames() {
     JsonDocument doc;
     JsonArray frames = doc.to<JsonArray>();
 
-    for (int i = 0; i < canMeter_.captureCount(); i++) {
-        const CanCapture& cap = canMeter_.capture(i);
+    static CanCapture caps[CAN_CAPTURE_BUFFER_SIZE];
+    int n = canMeter_.takeCapture(caps, CAN_CAPTURE_BUFFER_SIZE);
+    for (int i = 0; i < n; i++) {
+        const CanCapture& cap = caps[i];
         JsonObject frame = frames.add<JsonObject>();
 
         char idStr[12];
@@ -802,7 +803,6 @@ void Runtime::publishCapturedFrames() {
         mqttClient_.publish(topicCapture_.c_str(), payload);
     }
 
-    canMeter_.clearCapture();
 }
 
 // ============================================================================

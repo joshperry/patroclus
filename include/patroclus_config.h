@@ -75,6 +75,11 @@
 #define CAN_BITRATE 250000
 
 // TWAI RX queue depth (frames). See CanMeter::begin() for why it is this deep.
+// FreeRTOS priority of the CAN decode task (Arduino loop runs at 1 on core 1).
+#ifndef CAN_TASK_PRIORITY
+#define CAN_TASK_PRIORITY 5
+#endif
+
 #ifndef CAN_RX_QUEUE_LEN
 #define CAN_RX_QUEUE_LEN 256
 #endif
