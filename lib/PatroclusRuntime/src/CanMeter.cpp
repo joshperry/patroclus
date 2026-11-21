@@ -65,10 +65,10 @@ void CanMeter::processFrame(const twai_message_t& msg) {
 
     unsigned long now = millis();
 
-    // Handle register-based messages (0x19EFFF40)
-    // Format: [seq_lo][seq_hi][register][sub_seq][value 32-bit LE]
+    // Handle register messages (see CAN_ID_REGISTER in patroclus_config.h)
+    // Format: [mfr 0x66 0x99][register 16-bit LE][value 32-bit LE]
     if (msg.identifier == CAN_ID_REGISTER) {
-        uint8_t reg = msg.data[2];
+        uint16_t reg = (uint16_t)msg.data[2] | ((uint16_t)msg.data[3] << 8);
         uint32_t regVal = (uint32_t)msg.data[4] |
                           ((uint32_t)msg.data[5] << 8) |
                           ((uint32_t)msg.data[6] << 16) |
@@ -76,18 +76,9 @@ void CanMeter::processFrame(const twai_message_t& msg) {
 
         switch (reg) {
             case REG_ENERGY_FORWARD:
-                // Energy in Wh, convert to kWh
-                data_.totalEnergyForward = regVal / 1000.0f;
+                data_.totalEnergyForward = regVal * REG_ENERGY_SCALE_KWH;
+                data_.totalEnergyValid = true;
                 break;
-            //case REG_L1_PF:
-            //    data_.phases[0].powerFactor = regVal / 1000.0f;
-            //    break;
-            //case REG_L2_PF:
-            //    data_.phases[1].powerFactor = regVal / 1000.0f;
-            //    break;
-            //case REG_L3_PF:
-            //    data_.phases[2].powerFactor = regVal / 1000.0f;
-            //    break;
         }
         return;  // Don't fall through to 0x19F30xxx parsing
     }

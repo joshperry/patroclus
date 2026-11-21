@@ -132,7 +132,13 @@ inline bool defaultProjection(const Meter& meter, const MeterData& phys, JsonObj
     }
     if (anyValid) {
         values["Ac/Frequency"] = phys.frequency;
-        values["Ac/Energy/Forward"] = phys.totalEnergyForward;
+        // Null until the meter's counter has been heard: a 0 would read on the GX as a
+        // meter reset followed by a jump to the real total.
+        if (phys.totalEnergyValid) {
+            values["Ac/Energy/Forward"] = phys.totalEnergyForward;
+        } else {
+            values["Ac/Energy/Forward"] = nullptr;
+        }
     } else {
         values["Ac/Frequency"] = nullptr;
     }

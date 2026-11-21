@@ -32,7 +32,8 @@ struct PhaseMeasurement {
 // Physical meter data (3 phases from an MV-3P75CT)
 struct MeterData {
     float frequency;            // Hz (common to all phases)
-    float totalEnergyForward;   // kWh (total from meter register 0x50)
+    float totalEnergyForward;   // kWh (total import, meter register REG_ENERGY_FORWARD)
+    bool totalEnergyValid;      // false until the first energy register arrives
     PhaseMeasurement phases[3]; // Physical L1, L2, L3
 };
 

@@ -120,15 +120,23 @@
 #define CAN_ID_L2_POWER      0x19F30140
 #define CAN_ID_L3_POWER      0x19F30240
 
-// Register-based messages (0x19EFFF40)
-// Format: [seq_lo][seq_hi][register][sub_seq][value 32-bit LE]
+// Register messages: Victron proprietary PGN 0xEF00, broadcast.
+// Format: [mfr 0x66 0x99][register 16-bit LE][value 32-bit LE]
+// Bytes 0-1 are Victron's manufacturer header (0x9966 = code 358, marine), NOT a
+// sequence; the register is 16 bits. Matching on the low byte alone is what made the
+// old "0x50 energy" field read L1 voltage (0x2250) - it wandered up and down by tens
+// of Wh, which looked like a counter running backwards.
 #define CAN_ID_REGISTER      0x1CEFFF40
 
-// EFFF Register addresses
-#define REG_ENERGY_FORWARD   0x50    // Total energy in Wh
-#define REG_L1_PF            0x55    // L1 Power Factor × 1000
-#define REG_L2_PF            0x5A    // L2 Power Factor × 1000
-#define REG_L3_PF            0x09    // L3 Power Factor × 1000
+// Register map, from captures 2026-11-21 (patroclus01, split-phase shore):
+//   0x2191  import energy, 10 Wh/count - one count per 36.8 s at a steady 974 W
+//           = 9.96 Wh; monotonic. The only energy counter seen.
+//   0x2250-0x2254  L1 block: volts x100, ?, ?, ?, Hz x100
+//   0x2255-0x2259  L2 block: volts x100, three ~W-scale values, Hz x100
+//   0x225A-0x225E  L3 block (unconnected: ~1.5 V, zeros), Hz x100
+//   0x2209, 0x2234, 0x2238 (Hz x100), 0xEDDA (always 0) - unidentified.
+#define REG_ENERGY_FORWARD   0x2191
+#define REG_ENERGY_SCALE_KWH 0.01f   // kWh per count
 
 // ============================================================================
 // Timing Configuration (milliseconds)
