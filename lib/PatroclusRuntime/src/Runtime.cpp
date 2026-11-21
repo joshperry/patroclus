@@ -239,6 +239,7 @@ void Runtime::runStateMachine() {
                                            : String("Portal ready: ") + portalId());
                 changeState(STATE_RUNNING);
                 lastPublishTime_ = 0;    // Force immediate publish
+                resetCoalescers();       // a (re)connect may have invalidated everything
 
                 // Now the portal is known, arm the genset-handoff watch (per-connection).
                 if (gensetHandoffEnabled_) {
@@ -470,6 +471,22 @@ void Runtime::publishVirtualMeter(Meter& meter) {
 
     if (!meter.project(canMeter_.data(), values)) return;  // nothing fresh to publish
 
+    // Coalesce: drop keys that haven't meaningfully changed (removal after the walk -
+    // removing while iterating would invalidate the iterator).
+    Coalescer& c = meterCoal_[&meter - meters_];
+    unsigned long now = millis();
+    const char* drop[COALESCE_MAX_KEYS * 2];
+    size_t nDrop = 0;
+    for (JsonPair kv : values) {
+        bool isNull = kv.value().isNull();
+        float v = isNull ? 0.0f : kv.value().as<float>();
+        if (!c.admit(kv.key().c_str(), isNull, v, now) && nDrop < sizeof(drop) / sizeof(drop[0])) {
+            drop[nDrop++] = kv.key().c_str();
+        }
+    }
+    for (size_t i = 0; i < nDrop; i++) values.remove(drop[i]);
+    if (values.size() == 0) return;   // nothing changed
+
     gxClient_->publishProxy(doc);   // streamed to device/<id>/Proxy, non-retained
 }
 
@@ -488,7 +505,10 @@ void Runtime::publishExternalMeter(Meter& meter) {
 
     char topic[128];
     char payload[48];
+    Coalescer& c = meterCoal_[&meter - meters_];
+    unsigned long now = millis();
     for (JsonPair kv : values) {
+        if (!c.admit(kv.key().c_str(), kv.value().isNull(), kv.value().as<float>(), now)) continue;
         int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s",
                          portal, meter.externalType, meter.externalInstance, kv.key().c_str());
         if (n <= 0 || n >= (int)sizeof(topic)) continue;
@@ -541,6 +561,10 @@ void Runtime::publishAllMeters() {
 
     Meter* inlet = handoff ? gensetInletMeter() : nullptr;
 
+    // A handoff edge moves the inlet's power between two services; resend everything on
+    // both so neither is left holding a coalesced-away value.
+    if (handoff != handoffActive_) resetCoalescers();
+
     for (size_t i = 0; i < meterCount_; i++) {
         Meter& m = meters_[i];
         if (m.isExternal()) {
@@ -575,9 +599,16 @@ void Runtime::publishAllMeters() {
 }
 
 // Raw W/ write onto any service's dbus path (ours or another board's).
-void Runtime::writeW(const char* service, int instance, const char* leaf, float val) {
+void Runtime::resetCoalescers() {
+    for (size_t i = 0; i < GX_MAX_SERVICES; i++) meterCoal_[i].reset();
+    gensetCoal_.reset();
+}
+
+void Runtime::writeW(const char* service, int instance, const char* leaf, float val,
+                     Coalescer* c) {
     const char* portal = portalId();
     if (!portal[0] || instance < 0) return;
+    if (c && !c->admit(leaf, false, val, millis())) return;
     char topic[96];
     int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s", portal, service, instance, leaf);
     if (n <= 0 || n >= (int)sizeof(topic)) return;
@@ -587,9 +618,11 @@ void Runtime::writeW(const char* service, int instance, const char* leaf, float 
 }
 
 // Invalidate a path on a service we don't own (W/ null -> the GX shows it as unknown).
-void Runtime::writeWNull(const char* service, int instance, const char* leaf) {
+void Runtime::writeWNull(const char* service, int instance, const char* leaf,
+                         Coalescer* c) {
     const char* portal = portalId();
     if (!portal[0] || instance < 0) return;
+    if (c && !c->admit(leaf, true, 0.0f, millis())) return;
     char topic[96];
     int n = snprintf(topic, sizeof(topic), "W/%s/%s/%d/%s", portal, service, instance, leaf);
     if (n <= 0 || n >= (int)sizeof(topic)) return;
@@ -696,23 +729,23 @@ void Runtime::writeGensetAc(const Meter& inlet, bool zero) {
         // (2026-11-20). Zeroing (handoff OFF) is a real value and is always written.
         if (!zero && !isPhaseValid(phys, ph)) {
             anyStale = true;
-            snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeWNull("genset", gensetInstance_, leaf);
-            snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeWNull("genset", gensetInstance_, leaf);
-            snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeWNull("genset", gensetInstance_, leaf);
+            snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeWNull("genset", gensetInstance_, leaf, &gensetCoal_);
+            snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeWNull("genset", gensetInstance_, leaf, &gensetCoal_);
+            snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeWNull("genset", gensetInstance_, leaf, &gensetCoal_);
             continue;
         }
         anyValid = true;
         const PhaseMeasurement& d = phys.phases[ph];
         float powr = zero ? 0.0f : d.power;
-        snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.voltage);
-        snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.current);
-        snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeW("genset", gensetInstance_, leaf, powr);
+        snprintf(leaf, sizeof(leaf), "%s/Voltage", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.voltage, &gensetCoal_);
+        snprintf(leaf, sizeof(leaf), "%s/Current", legs[v]); writeW("genset", gensetInstance_, leaf, zero ? 0.0f : d.current, &gensetCoal_);
+        snprintf(leaf, sizeof(leaf), "%s/Power",   legs[v]); writeW("genset", gensetInstance_, leaf, powr, &gensetCoal_);
         total += powr;
     }
-    if (anyStale) writeWNull("genset", gensetInstance_, "Ac/Power");
-    else writeW("genset", gensetInstance_, "Ac/Power", total);
-    if (zero || anyValid) writeW("genset", gensetInstance_, "Ac/Frequency", zero ? 0.0f : phys.frequency);
-    else writeWNull("genset", gensetInstance_, "Ac/Frequency");
+    if (anyStale) writeWNull("genset", gensetInstance_, "Ac/Power", &gensetCoal_);
+    else writeW("genset", gensetInstance_, "Ac/Power", total, &gensetCoal_);
+    if (zero || anyValid) writeW("genset", gensetInstance_, "Ac/Frequency", zero ? 0.0f : phys.frequency, &gensetCoal_);
+    else writeWNull("genset", gensetInstance_, "Ac/Frequency", &gensetCoal_);
 }
 
 // Zero the inlet meter's OWN grid service power paths (raw W/, synced with the genset
@@ -723,9 +756,9 @@ void Runtime::zeroInletGrid(const Meter& inlet) {
     const char* legPower[] = {"Ac/L1/Power", "Ac/L2/Power", "Ac/L3/Power"};
     for (int v = 0; v < 3; v++) {
         if (inlet.physicalPhase[v] < 0) continue;
-        writeW("grid", inst, legPower[v], 0.0f);
+        writeW("grid", inst, legPower[v], 0.0f, &meterCoal_[&inlet - meters_]);
     }
-    writeW("grid", inst, "Ac/Power", 0.0f);
+    writeW("grid", inst, "Ac/Power", 0.0f, &meterCoal_[&inlet - meters_]);
 }
 
 // The GX portal id: from the session once our own services bind, else the value

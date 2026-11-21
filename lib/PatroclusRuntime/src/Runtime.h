@@ -39,6 +39,7 @@
 
 #include "CanMeter.h"
 #include "VirtualMeter.h"
+#include "Coalescer.h"
 
 namespace patroclus {
 
@@ -100,8 +101,12 @@ private:
     void learnPortalFromTopic(const char* topic);
 
     // raw W/<portal>/<service>/<inst>/<leaf> = {"value":val} (the flashmq dbus bridge)
-    void writeW(const char* service, int instance, const char* leaf, float val);
-    void writeWNull(const char* service, int instance, const char* leaf);
+    // Raw W/ writes; with a Coalescer, an unchanged value is skipped (see Coalescer.h).
+    void writeW(const char* service, int instance, const char* leaf, float val,
+                Coalescer* c = nullptr);
+    void writeWNull(const char* service, int instance, const char* leaf,
+                    Coalescer* c = nullptr);
+    void resetCoalescers();                              // GX may have forgotten values
     void logPhaseFreshness();                            // CAN fresh/stale edge log
 
     // genset handoff (transfer-switched inlet meter -> running genset's AC paths)
@@ -201,6 +206,9 @@ private:
     bool ledState_ = false;
     // Last-seen CAN freshness per physical phase (-1 = not yet sampled), for edge logs.
     int8_t phaseFresh_[3] = {-1, -1, -1};
+    // Per-meter publish coalescing (indexed like meters_), plus the genset handoff target.
+    Coalescer meterCoal_[GX_MAX_SERVICES];
+    Coalescer gensetCoal_;
 };
 
 }  // namespace patroclus

@@ -76,6 +76,17 @@
 
 // TWAI RX queue depth (frames). See CanMeter::begin() for why it is this deep.
 // FreeRTOS priority of the CAN decode task (Arduino loop runs at 1 on core 1).
+// Publish coalescing (see lib/PatroclusRuntime/src/Coalescer.h): a key goes out only on a
+// change past its deadband, a valid<->null switch, or after COALESCE_REFRESH_MS unsent.
+#ifndef COALESCE_REFRESH_MS
+#define COALESCE_REFRESH_MS   30000   // periodic full refresh (bounds a lost QoS-0 write)
+#endif
+#define COALESCE_POWER_W      5.0f    // power deadband floor, W ...
+#define COALESCE_POWER_REL    0.01f   // ... or 1 % of the last sent value, whichever is larger
+#define COALESCE_VOLTS        0.2f
+#define COALESCE_AMPS         0.05f
+#define COALESCE_MAX_KEYS     24      // per meter / per target service
+
 #ifndef CAN_TASK_PRIORITY
 #define CAN_TASK_PRIORITY 5
 #endif
