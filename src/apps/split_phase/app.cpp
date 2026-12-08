@@ -26,10 +26,13 @@ static Runtime rt;
 void setup() {
     rt.setIdentity("patroclus01");
 
-    // Split-phase shore/gen input: physical L1 -> virtual L1, physical L2 -> virtual L2.
+    // Split-phase shore/gen input, legs deliberately swapped: the inverter is fed from
+    // physical L2, but its single-phase vebus service lives on GX leg L1. systemcalc
+    // subtracts per leg (grid[Lx] - vebus.ActiveIn[Lx]), so the leg feeding the inverter
+    // must be published as L1 or the inverter's own input shows up as a phantom AC load.
     rt.addMeter("grid_shore", "Shore Power", "grid")
-        .mapPhase(0, 0)
-        .mapPhase(1, 1);
+        .mapPhase(0, 1)   // GX L1 <- physical L2 (feeds the inverter)
+        .mapPhase(1, 0);  // GX L2 <- physical L1
 
     // While a genset runs, hand this inlet's reading to the genset service (and zero the
     // grid service) so the transfer-switched power isn't double-counted as grid+genset.

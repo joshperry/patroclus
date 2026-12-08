@@ -1,7 +1,7 @@
 /*
  * apps/inverter - patroclus02: the inverter's input and output.
  *
- * This board's MV-3P75CT has one CT on the inverter's (single-phase, L1-fed) input
+ * This board's MV-3P75CT has one CT on the inverter's (single-phase) input
  * conductor and one on its output-bus conductor. The Magnum inverter is registered on
  * the GX as a com.victronenergy.vebus device by hypnos, but the Magnum's RS485 protocol
  * can't measure real AC power - hypnos publishes only V/I/ActiveInput. So patroclus02 is
@@ -15,8 +15,9 @@
  *       split-phase "Shore Power" grid meter)
  *   ConsumptionOnOutput    = vebus.Ac/Out/P                             (loads behind the
  *       inverter)
- * The inverter is single-phase L1-fed, so both writes land on vebus leg L1; Venus treats
- * the absent vebus L2 as 0, leaving grid.L2 = HVAC on L2. See the accounting notes.
+ * The inverter is single-phase, so both writes land on vebus leg L1; Venus treats the
+ * absent vebus L2 as 0. It is physically fed from shore L2, so patroclus01 publishes that
+ * leg as GX L1 (see apps/split_phase) to make the per-leg subtraction line up.
  *
  * Physical channel vs. published leg are decoupled: the MV-3P75CT draws its own supply
  * from its L1 voltage terminal, so the ALWAYS-LIVE inverter output is wired to physical
