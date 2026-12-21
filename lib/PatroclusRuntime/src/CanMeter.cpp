@@ -64,10 +64,11 @@ void CanMeter::processFrame(const twai_message_t& msg) {
     }
 
     unsigned long now = millis();
+    const uint32_t id = msg.identifier & CAN_ID_SA_MASK;   // ignore the source address
 
     // Handle register messages (see CAN_ID_REGISTER in patroclus_config.h)
     // Format: [mfr 0x66 0x99][register 16-bit LE][value 32-bit LE]
-    if (msg.identifier == CAN_ID_REGISTER) {
+    if (id == CAN_ID_REGISTER) {
         uint16_t reg = (uint16_t)msg.data[2] | ((uint16_t)msg.data[3] << 8);
         uint32_t regVal = (uint32_t)msg.data[4] |
                           ((uint32_t)msg.data[5] << 8) |
@@ -92,7 +93,7 @@ void CanMeter::processFrame(const twai_message_t& msg) {
                     ((int32_t)msg.data[6] << 16) |
                     ((int32_t)msg.data[7] << 24);
 
-    switch (msg.identifier) {
+    switch (id) {
         // L1 Voltage/Frequency
         case CAN_ID_L1_VOLTAGE:
             data_.phases[0].voltage = val16 / 10.0f;

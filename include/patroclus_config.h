@@ -105,20 +105,24 @@
 // ============================================================================
 // CAN Message IDs - VE.CAN Energy Meter Format
 // ============================================================================
-// Source address 0x40, 29-bit extended IDs
+// 29-bit extended IDs, listed WITHOUT the source address (low byte). The ESP32 sits
+// alone on the meter's own CAN bus, so the SA carries no information - and the meter
+// re-claims it on its own (patroclus01's moved 0x40 -> 0x41, 2026-12-21, and every phase
+// went stale). Frames are matched as (id & CAN_ID_SA_MASK).
+#define CAN_ID_SA_MASK       0x1FFFFF00
 
 // Per-phase voltage/frequency messages (0x19F30xxx)
 // Format: [seq_lo][seq_hi][val1_lo][val1_hi][val2_b0][val2_b1][val2_b2][val2_b3]
 // val1 = Voltage × 10, val2 bytes 6-7 = Frequency × 10
-#define CAN_ID_L1_VOLTAGE    0x19F30340
-#define CAN_ID_L2_VOLTAGE    0x19F30440
-#define CAN_ID_L3_VOLTAGE    0x19F30540
+#define CAN_ID_L1_VOLTAGE    0x19F30300
+#define CAN_ID_L2_VOLTAGE    0x19F30400
+#define CAN_ID_L3_VOLTAGE    0x19F30500
 
 // Per-phase current/power messages (0x19F30xxx)
 // val1 = Current × 10, val2 = signed power in Watts
-#define CAN_ID_L1_POWER      0x19F30040
-#define CAN_ID_L2_POWER      0x19F30140
-#define CAN_ID_L3_POWER      0x19F30240
+#define CAN_ID_L1_POWER      0x19F30000
+#define CAN_ID_L2_POWER      0x19F30100
+#define CAN_ID_L3_POWER      0x19F30200
 
 // Register messages: Victron proprietary PGN 0xEF00, broadcast.
 // Format: [mfr 0x66 0x99][register 16-bit LE][value 32-bit LE]
@@ -126,7 +130,7 @@
 // sequence; the register is 16 bits. Matching on the low byte alone is what made the
 // old "0x50 energy" field read L1 voltage (0x2250) - it wandered up and down by tens
 // of Wh, which looked like a counter running backwards.
-#define CAN_ID_REGISTER      0x1CEFFF40
+#define CAN_ID_REGISTER      0x1CEFFF00
 
 // Register map, from captures 2026-11-21 (patroclus01, split-phase shore):
 //   0x2191  import energy, 10 Wh/count - one count per 36.8 s at a steady 974 W

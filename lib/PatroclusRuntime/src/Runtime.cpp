@@ -870,7 +870,10 @@ void Runtime::handleCommand(const char* cmd) {
             response += " I=" + String(data.current, 2);
             response += " P=" + String(data.power, 0);
             response += " PF=" + String(data.powerFactor, 3);
-            response += " (" + String(data.valid ? "ok" : "stale") + ")\n";
+            // Same freshness test the publish path uses; "never" = no frame since boot.
+            if (!data.valid) response += " (never)\n";
+            else response += String(" (") + (isPhaseValid(md, i) ? "ok" : "STALE") + ", "
+                             + String((millis() - data.lastUpdate) / 1000.0f, 1) + "s ago)\n";
         }
 
         // Virtual meters (own services bind all-or-nothing; external meters raw-write
