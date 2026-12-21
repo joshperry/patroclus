@@ -56,6 +56,25 @@ public:
         return *this;
     }
 
+    // --- composite external write ---------------------------------------------
+    // When set, this meter does NOT register its own GX service. Instead the runtime
+    // raw-writes each key its projection fills to W/<portal>/<externalType>/<externalInstance>/<key>,
+    // feeding a value a device can't self-measure onto that device's own service - e.g.
+    // patroclus02 writing the Magnum inverter's real AC power onto hypnos's vebus device
+    // (hypnos owns identity/state/V/I; patroclus02 owns the power). The projection MUST
+    // emit the TARGET service's leaf paths (vebus uses "Ac/ActiveIn/L1/P", not the grid
+    // meter's "Ac/L1/Power") and should emit 0 rather than skip when the CT is stale, so
+    // the target never holds a phantom value. See [[inverter-accounting-direction]].
+    const char* externalType = nullptr;     // e.g. "vebus"; null = normal own-service meter
+    int externalInstance = -1;              // that service's device instance on the GX
+
+    Meter& writeToExternal(const char* type, int instance) {
+        externalType = type;
+        externalInstance = instance;
+        return *this;
+    }
+    bool isExternal() const { return externalType != nullptr; }
+
     int phaseCount() const {
         int n = 0;
         for (int i = 0; i < 3; i++) if (physicalPhase[i] >= 0) n++;
@@ -70,24 +89,30 @@ public:
 };
 
 inline bool defaultProjection(const Meter& meter, const MeterData& phys, JsonObject values) {
-    // Publish only when at least one mapped phase has fresh data.
-    bool hasValidData = false;
-    for (int v = 0; v < 3; v++) {
-        if (isPhaseValid(phys, meter.physicalPhase[v])) { hasValidData = true; break; }
-    }
-    if (!hasValidData) return false;
-
+    // A stale mapped phase is published as null (invalid on the GX), never skipped: a
+    // skipped path keeps its last value on the GX, so a CAN gap would show a frozen,
+    // plausible-looking reading (seen 2026-11-20 - grid voltage held at 120.6 V for ~2
+    // min). Totals that include a stale phase are unknowable, so they go null too.
     float totalPower = 0;
     float totalEnergyRev = 0;
+    bool anyValid = false;
+    bool anyStale = false;
     const char* phasePaths[] = {"Ac/L1", "Ac/L2", "Ac/L3"};
 
     for (int v = 0; v < 3; v++) {
         int phys_i = meter.physicalPhase[v];
         if (phys_i < 0 || phys_i >= 3) continue;
-        if (!isPhaseValid(phys, phys_i)) continue;
-
-        const PhaseMeasurement& d = phys.phases[phys_i];
         String base = String(phasePaths[v]);
+        if (!isPhaseValid(phys, phys_i)) {
+            anyStale = true;
+            values[base + "/Voltage"] = nullptr;
+            values[base + "/Current"] = nullptr;
+            values[base + "/Power"] = nullptr;
+            values[base + "/PowerFactor"] = nullptr;
+            continue;  // energy counters are cumulative; leave the last good total
+        }
+        anyValid = true;
+        const PhaseMeasurement& d = phys.phases[phys_i];
         values[base + "/Voltage"] = d.voltage;
         values[base + "/Current"] = d.current;
         values[base + "/Power"] = d.power;
@@ -99,10 +124,24 @@ inline bool defaultProjection(const Meter& meter, const MeterData& phys, JsonObj
         totalEnergyRev += d.energyReverse;
     }
 
-    values["Ac/Power"] = totalPower;
-    values["Ac/Frequency"] = phys.frequency;
-    values["Ac/Energy/Forward"] = phys.totalEnergyForward;
-    values["Ac/Energy/Reverse"] = totalEnergyRev;
+    if (anyStale) {
+        values["Ac/Power"] = nullptr;
+    } else {
+        values["Ac/Power"] = totalPower;
+        values["Ac/Energy/Reverse"] = totalEnergyRev;
+    }
+    if (anyValid) {
+        values["Ac/Frequency"] = phys.frequency;
+        // Null until the meter's counter has been heard: a 0 would read on the GX as a
+        // meter reset followed by a jump to the real total.
+        if (phys.totalEnergyValid) {
+            values["Ac/Energy/Forward"] = phys.totalEnergyForward;
+        } else {
+            values["Ac/Energy/Forward"] = nullptr;
+        }
+    } else {
+        values["Ac/Frequency"] = nullptr;
+    }
     return true;
 }
 
